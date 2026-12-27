@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.local
+*.log
+coverage/
+.nyc_output/
+android/
+ios/
+
+# NOTE: package-lock.json IS committed on purpose —
+# render.yaml's `npm ci` build step requires it.

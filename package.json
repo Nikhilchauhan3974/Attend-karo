@@ -1,0 +1,22 @@
+{
+  "name": "attend-kro",
+  "version": "1.0.0",
+  "description": "Attend Kro — Live Multi-Platform KL ERP Companion Layer",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @attend-kro/core && npm run build -w @attend-kro/web && npm run build -w @attend-kro/api && npm run build -w @attend-kro/extension",
+    "dev:web": "npm run dev -w @attend-kro/web",
+    "dev:api": "npm run dev -w @attend-kro/api",
+    "dev:ext": "npm run dev -w @attend-kro/extension",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

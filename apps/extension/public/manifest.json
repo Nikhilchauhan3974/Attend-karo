@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Attend Kro — KL ERP Companion",
+  "version": "1.0.0",
+  "description": "Injects an Open in Attend Kro button on the KL ERP and syncs Attendance, Timetable, Seating Rooms & CGPA into the Attend Kro dashboard. Zero password handling — uses your logged-in ERP session.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting",
+    "offscreen",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "https://newerp.kluniversity.in/*"
+  ],
+  "background": {
+    "service_worker": "dist/src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://newerp.kluniversity.in/*"],
+      "js": ["dist/src/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Attend Kro",
+    "default_popup": "dist/popup.html"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

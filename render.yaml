@@ -1,0 +1,28 @@
+# Attend Kro — Render deployment for the stateless API relay (apps/api).
+# Zero database: no Render managed DB is attached by design.
+#
+# Setup:
+#   1. Create a Render account and link this GitHub repo.
+#   2. Render auto-reads render.yaml:  https://<account>.onrender.com  → New → Blueprint
+#   3. Replace the CORS_ORIGINS placeholder with your live Vercel URL.
+
+services:
+  - type: web
+    name: attend-kro-api
+    runtime: node
+    rootDirectory: .
+    plan: starter
+    autoDeploy: true
+    buildCommand: npm ci && npm run build -w @attend-kro/core && npm run build -w @attend-kro/api
+    startCommand: node apps/api/dist/index.js
+    healthCheckPath: /api/health
+    # The relay is stateless — Render's free "spinning down" instances are fine.
+    # (On the Free plan set plan: free and note cold starts of ~30s.)
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: CORS_ORIGINS
+        # Replace with your deployed web app, e.g. https://attend-kro.vercel.app
+        value: https://YOUR_APP.vercel.app
