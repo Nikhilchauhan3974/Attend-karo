@@ -5,14 +5,21 @@
 // auth. We only ever read the session the browser has already granted.
 //
 // Message protocol:
-//   content → bg : {type:'attkro:open', payload:{academicYear, semester, force?}}
-//   bg    → storage: attkro-snapshot written after successful sync
+//   content → bg : {type:'attkro:open', payload:{academicYear, semester, force?, urlOverrides?}}
+//   bg    → storage: attkro-snapshot written after sync (real or demo)
 //   bg    → storage: attkro-last-error + attkro-fallback set on failure
 //   bg    → web tab: chrome.tabs.sendMessage to attend-kro-navy.vercel.app
 //   popup: reads chrome.storage.local['attkro-snapshot'] / 'attkro-last-error'
+//
+// Fetch strategy:
+//   - Each of the 5 ERP pages is fetched independently with Promise.allSettled
+//     so a single 404 does NOT kill the other 4 pages.
+//   - Only when ALL 5 fail do we fall back to the full demo dataset.
+//   - Partial failures are stored in attkro-last-error so the popup can show
+//     exactly which sections failed.
 
 import {
-  attendanceUrl,
+  CgpaSummary,
   demoSnapshot,
   ERP_ROUTES,
   parseAttendanceRegister,
@@ -21,26 +28,37 @@ import {
   parseSeatingPlan,
   parseStudentTimetable,
   ErpSnapshot,
+  StudentIdentity,
 } from '@attend-kro/core';
 
 /** The live Vercel web app URL — broadcast target for live-tab updates. */
 const WEB_URL_PREFIX = 'https://attend-kro-navy.vercel.app';
 
+type UrlOverrides = {
+  identity?: string;
+  attendance?: string;
+  timetable?: string;
+  seating?: string;
+  cgpa?: string;
+};
+
 /**
  * Fetch a single ERP page.
+ * - Logs the URL and response status for debugging.
  * - Uses `credentials: 'include'` so the browser's session cookie is sent.
- * - Uses `redirect: 'follow'` (default) to handle any internal redirects.
- * - Detects the login page (session expired) on the identity route.
+ * - Uses `redirect: 'follow'` to handle any internal redirects.
+ * - Includes the full URL in the thrown error message.
  */
 async function getPage(url: string): Promise<string> {
+  console.log('[AttendKro] fetching:', url);
   const res = await fetch(url, {
     credentials: 'include',
     redirect: 'follow',
     headers: { Accept: 'text/html' },
   });
+  console.log('[AttendKro] fetched:', url, res.status);
   if (!res.ok) {
-    const path = new URL(url).pathname + new URL(url).search;
-    throw new Error(`HTTP ${res.status} on ${path}`);
+    throw new Error(`HTTP ${res.status} on ${url}`);
   }
   const html = await res.text();
   // Session-expired guard: the identity page should render the dashboard,
@@ -49,39 +67,41 @@ async function getPage(url: string): Promise<string> {
     url.includes('site%2Findexindi') &&
     /<form[^>]*(login|signin)|loginform|Enter Your Password/i.test(html)
   ) {
-    throw new Error('ERP session expired — log in at newerp.kluniversity.in and retry');
+    throw new Error(
+      `ERP session expired on ${url} — log in at newerp.kluniversity.in and retry`
+    );
   }
   return html;
 }
 
-function parse(html: string, url: string): ErpSnapshot {
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  const { summary, results } = parseMyCgpa(doc);
-  return {
-    identity: parseIdentity(doc, url),
-    academicYear: '',
-    semester: '',
-    attendance: parseAttendanceRegister(doc),
-    timetable: parseStudentTimetable(doc),
-    seating: parseSeatingPlan(doc),
-    results,
-    cgpa: summary,
-    syncedAt: new Date().toISOString(),
-  };
+/**
+ * Append Academicyear and Semesterid params to an attendance URL
+ * when the discovered sidebar link doesn't already have them.
+ */
+function augmentAttendanceUrl(url: string, year: string, sem: string): string {
+  if (url.includes('Academicyear=')) return url; // already has the params
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}Academicyear=${encodeURIComponent(
+    year
+  )}&Semesterid=${encodeURIComponent(sem)}`;
+}
+
+function makeDoc(html: string): Document {
+  return new DOMParser().parseFromString(html, 'text/html');
 }
 
 /**
  * Best-effort broadcast to any open tab of the Attend Kro web app.
- * The web app listens on `chrome.runtime.onMessage` when running inside
- * an extension context; plain PWA tabs rely on chrome.storage.local
- * polling instead. This call is fire-and-forget.
+ * Fire-and-forget: the web app also polls chrome.storage.local.
  */
 async function broadcastToWebTab(snapshot: ErpSnapshot): Promise<void> {
   try {
     const tabs = await chrome.tabs.query({ url: `${WEB_URL_PREFIX}/*` });
     for (const t of tabs) {
       if (t.id !== undefined) {
-        chrome.tabs.sendMessage(t.id, { type: 'attkro:sync', snapshot }).catch(() => undefined);
+        chrome.tabs
+          .sendMessage(t.id, { type: 'attkro:sync', snapshot })
+          .catch(() => undefined);
       }
     }
   } catch {
@@ -91,63 +111,147 @@ async function broadcastToWebTab(snapshot: ErpSnapshot): Promise<void> {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type !== 'attkro:open') return;
-  const { academicYear, semester } = msg.payload ?? {};
+
+  const p = msg.payload ?? {};
+  const yr: string = p.academicYear ?? '2026-2027';
+  const sem: string = p.semester ?? 'Odd Sem';
+  const ov: UrlOverrides | undefined = p.urlOverrides;
 
   (async () => {
-    try {
-      const urls = [
-        ERP_ROUTES.identity,
-        attendanceUrl(academicYear ?? '2026-2027', semester ?? 'Odd Sem'),
-        ERP_ROUTES.timetable,
-        ERP_ROUTES.seating,
-        ERP_ROUTES.cgpa,
-      ];
+    // Build the URL list — use discovered sidebar URLs when available,
+    // fall back to the hardcoded ERP_ROUTES constants otherwise.
+    const urls = [
+      ov?.identity ?? ERP_ROUTES.identity,
+      augmentAttendanceUrl(ov?.attendance ?? ERP_ROUTES.attendance, yr, sem),
+      ov?.timetable ?? ERP_ROUTES.timetable,
+      ov?.seating ?? ERP_ROUTES.seating,
+      ov?.cgpa ?? ERP_ROUTES.cgpa,
+    ];
+    const labels = ['identity', 'attendance', 'timetable', 'seating', 'cgpa'] as const;
 
-      const [identityHtml, attHtml, ttHtml, seatHtml, cgpaHtml] = await Promise.all(
-        urls.map(getPage)
+    console.log(
+      '[AttendKro] sync starting — year:', yr, 'sem:', sem,
+      ov ? '(using discovered URLs)' : '(using hardcoded routes)'
+    );
+    urls.forEach((u, i) => console.log(`[AttendKro] ${labels[i]} → ${u}`));
+
+    // Fetch all 5 pages independently — one 404 must NOT kill the other 4.
+    const settled = await Promise.allSettled(urls.map(getPage));
+
+    const htmls: (string | null)[] = [null, null, null, null, null];
+    const failures: string[] = [];
+
+    for (let i = 0; i < settled.length; i++) {
+      if (settled[i].status === 'fulfilled') {
+        htmls[i] = settled[i].value;
+      } else {
+        const reason =
+          settled[i].reason instanceof Error
+            ? settled[i].reason.message
+            : String(settled[i].reason);
+        failures.push(`${labels[i]}: ${reason}`);
+        console.error(
+          `[AttendKro] ${labels[i]} fetch failed → ${urls[i]}: ${reason}`
+        );
+      }
+    }
+
+    // ── ALL 5 failed → full demo fallback ──────────────────────────────────
+    if (failures.length === 5) {
+      const allFailed = failures.join(' | ');
+      console.error(
+        '[AttendKro] All 5 ERP fetches failed → demo fallback:', allFailed
       );
+      await chrome.storage.local.set({
+        'attkro-last-error': {
+          message: allFailed,
+          at: new Date().toISOString(),
+        },
+      });
+      const snap = demoSnapshot(yr, sem);
+      await chrome.storage.local.set({
+        'attkro-snapshot': snap,
+        'attkro-fallback': true,
+      });
+      sendResponse({ ok: false, error: allFailed, snapshot: snap });
+      return;
+    }
 
-      const base: ErpSnapshot = parse(identityHtml, urls[0]);
-      base.attendance = parse(attHtml, urls[1]).attendance.length
-        ? parse(attHtml, urls[1]).attendance
-        : base.attendance;
-      base.timetable = parse(ttHtml, urls[2]).timetable;
-      base.seating = parse(seatHtml, urls[3]).seating;
-      const cg = parse(cgpaHtml, urls[4]);
-      base.results = cg.results;
-      base.cgpa = cg.cgpa;
-      base.academicYear = academicYear ?? '2026-2027';
-      base.semester = semester ?? 'Odd Sem';
-      base.syncedAt = new Date().toISOString();
+    // ── Build a real snapshot from whatever pages succeeded ────────────────
+    const emptyIdentity: StudentIdentity = {
+      universityId: '',
+      name: '',
+      avatarUrl: '',
+    };
+    const emptyCgpa: CgpaSummary = {
+      registeredCredits: 0,
+      declaredCredits: 0,
+      obtainedCredits: 0,
+      awaitingCredits: 0,
+      cumulativeCredits: 0,
+      cgpa: 0,
+    };
 
-      // Persist the snapshot and clear any stale error / fallback flags.
+    const base: ErpSnapshot = {
+      identity: htmls[0]
+        ? parseIdentity(makeDoc(htmls[0]!), urls[0])
+        : emptyIdentity,
+      academicYear: yr,
+      semester: sem,
+      attendance: [],
+      timetable: [],
+      seating: [],
+      results: [],
+      cgpa: emptyCgpa,
+      syncedAt: new Date().toISOString(),
+    };
+
+    if (htmls[1]) {
+      const att = parseAttendanceRegister(makeDoc(htmls[1]!));
+      if (att.length) base.attendance = att;
+    }
+    if (htmls[2]) {
+      base.timetable = parseStudentTimetable(makeDoc(htmls[2]!));
+    }
+    if (htmls[3]) {
+      base.seating = parseSeatingPlan(makeDoc(htmls[3]!));
+    }
+    if (htmls[4]) {
+      const { summary, results } = parseMyCgpa(makeDoc(htmls[4]!));
+      base.results = results;
+      base.cgpa = summary;
+    }
+
+    if (failures.length > 0) {
+      // Partial success — real data, but store which sections failed so the
+      // popup can show a "partial sync" warning instead of "Not connected".
+      await chrome.storage.local.set({
+        'attkro-snapshot': base,
+        'attkro-last-error': {
+          message: failures.join(' | '),
+          at: new Date().toISOString(),
+        },
+        'attkro-fallback': false,
+      });
+      console.warn(
+        '[AttendKro] Partial sync — sections that failed:', failures
+      );
+    } else {
+      // Full success
       await chrome.storage.local.set({
         'attkro-snapshot': base,
         'attkro-last-error': null,
       });
       await chrome.storage.local.remove('attkro-fallback');
-
-      await broadcastToWebTab(base);
-      sendResponse({ ok: true, snapshot: base });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      console.error('[attkro] sync failed:', err);
-
-      // Persist the exact reason so the popup can show WHY sync failed
-      // instead of leaving the user stuck on "Not connected yet".
-      await chrome.storage.local.set({
-        'attkro-last-error': { message: reason, at: new Date().toISOString() },
-      });
-
-      // Fall back to demo data so the dashboard is never empty.
-      const snap = demoSnapshot(academicYear ?? '2026-2027', semester ?? 'Odd Sem');
-      await chrome.storage.local.set({
-        'attkro-snapshot': snap,
-        'attkro-fallback': true,
-      });
-
-      sendResponse({ ok: false, error: reason, snapshot: snap });
     }
+
+    await broadcastToWebTab(base);
+    sendResponse({
+      ok: failures.length === 0,
+      snapshot: base,
+      partialFailures: failures.length > 0 ? failures : undefined,
+      error: failures.length > 0 ? failures.join(' | ') : undefined,
+    });
   })();
   return true; // keep the message channel open for the async response
 });

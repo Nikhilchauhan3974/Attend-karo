@@ -117,6 +117,15 @@ async function main(): Promise<void> {
     </div>`;
   }
 
+  // Partial sync: real data was fetched, but some sections returned errors.
+  if (!isFallback && lastError?.message) {
+    html += `<div class="card" style="border-color:rgba(251,146,60,.2)">
+      <div style="font-size:11px;color:#fbbf24">
+        ⚠ Partial sync — ${esc(lastError.message.slice(0, 150))}
+      </div>
+    </div>`;
+  }
+
   const overall = overallWeighted(s.attendance, weights);
   const okOverall = pctClass(overall.percentage, threshold);
 
