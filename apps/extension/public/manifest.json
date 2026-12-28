@@ -8,7 +8,8 @@
     "activeTab",
     "scripting",
     "offscreen",
-    "clipboardWrite"
+    "clipboardWrite",
+    "tabs"
   ],
   "host_permissions": [
     "https://newerp.kluniversity.in/*"
