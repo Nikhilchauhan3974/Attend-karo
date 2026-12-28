@@ -9,7 +9,7 @@ export const ERP_ROUTES = {
   cgpa: `${ERP_BASE}/index.php?r=studentinfo%2Fstudentendexamresult%2Fsearchgetmycgpa`,
 } as const;
 
-export const ACADEMIC_YEARS = ['2026-2027', '2025-2026'];
+export const ACADEMIC_YEARS = ['2026-2027', '2027-2028', '2025-2026', '2024-2025', '2023-2024'];
 export const SEMESTERS = ['Odd Sem', 'Even Sem', 'Summer Term', 'Term3'] as const;
 export type SemesterId = (typeof SEMESTERS)[number];
 

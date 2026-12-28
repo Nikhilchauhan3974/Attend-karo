@@ -16,8 +16,11 @@ import { JSDOM } from 'jsdom';
 import {
   attendanceUrl,
   demoSnapshot,
+  discoverSearchForm,
   ERP_BASE,
   ERP_ROUTES,
+  hasDataTable,
+  needsFormSubmit,
   parseAttendanceRegister,
   parseIdentity,
   parseMyCgpa,
@@ -37,36 +40,141 @@ const ERP_LOGIN_URL = `${ERP_BASE}/index.php?r=site%2Flogin`;
  * credentials to disk or logs; they live in a single local variable
  * scoped to this function call.
  */
-async function erpFetch(url: string, cookie: string): Promise<string> {
-  const res = await fetch(url, {
-    headers: {
-      'Accept': 'text/html,application/xhtml+xml',
-      'User-Agent': 'Mozilla/5.0 (AttendKro/1.0) AppleWebKit/537.36',
-      ...(cookie ? { Cookie: cookie } : {}),
-    },
-    redirect: 'follow',
+export interface PageResult {
+  html: string;
+  url: string;
+  status: number;
+  title: string;
+  formSubmitted: boolean;
+}
+
+/**
+ * Fetch a KL ERP data page, submitting its year/semester search form when
+ * the plain GET only returned an empty filter form.
+ *
+ * A plain GET on e.g. `studentdailyattendance/searchgetinput` returns a
+ * `<form>` with `Academicyear` / `Semesterid` <select>s and a hidden
+ * `_csrf` input — NOT the attendance table. So:
+ *   1. GET the route with the authenticated cookies.
+ *   2. If the page has a select-filter form but no data table, discover the
+ *      form (action, method, _csrf, matched option values) and submit it.
+ *   3. Return whichever HTML ended up carrying the data.
+ */
+async function fetchDataPage(
+  label: string,
+  routeUrl: string,
+  cookie: string,
+  filters: { academicYear: string; semester: string },
+  fallbackUrl?: string
+): Promise<PageResult> {
+  const h = (extra?: Record<string, string>) => ({
+    Accept: 'text/html,application/xhtml+xml',
+    'User-Agent': UA,
+    ...(cookie ? { Cookie: cookie } : {}),
+    ...extra,
   });
-  if (!res.ok) throw new Error(`ERP ${res.status} for ${url.split('?')[0]}`);
-  return res.text();
+
+  const getRes = await fetch(routeUrl, { headers: h(), redirect: 'follow' });
+  if (getRes.status >= 400) {
+    throw new Error(`ERP HTTP ${getRes.status} for ${label} (${routeUrl})`);
+  }
+  let html = await getRes.text();
+  let formSubmitted = false;
+  let finalUrl = getRes.url || routeUrl;
+
+  if (needsFormSubmit(html)) {
+    const doc = new JSDOM(html, { url: finalUrl }).window.document;
+    const form = discoverSearchForm(doc, finalUrl, filters);
+    if (form) {
+      const query = new URLSearchParams(form.fields).toString();
+      const target =
+        form.method === 'GET'
+          ? `${form.action}${form.action.includes('?') ? '&' : '?'}${query}`
+          : form.action;
+      console.log(
+        `[attkro] ${label}: empty filter form → submitting (${form.method}) ${target} with ${Object.keys(form.fields).length} fields`
+      );
+      const subRes = await fetch(target, {
+        method: form.method === 'GET' ? 'GET' : 'POST',
+        headers: h({
+          ...(form.method !== 'GET'
+            ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+            : {}),
+          Referer: finalUrl,
+        }),
+        ...(form.method !== 'GET' ? { body: query } : {}),
+        redirect: 'follow',
+      });
+      finalUrl = subRes.url || target;
+      html = await subRes.text();
+      formSubmitted = true;
+      if (subRes.status >= 400) {
+        console.warn(
+          `[attkro] ${label}: form submit HTTP ${subRes.status} on ${target}`
+        );
+      }
+      // Last-resort fallback (e.g. attendance GET params) when the submit
+      // still came back without a data table.
+      if (fallbackUrl && !hasDataTable(html)) {
+        const fb = await fetch(fallbackUrl, { headers: h(), redirect: 'follow' });
+        if (fb.ok) {
+          const fbText = await fb.text();
+          if (hasDataTable(fbText)) {
+            html = fbText;
+            finalUrl = fb.url || fallbackUrl;
+          }
+        }
+      }
+    } else {
+      console.warn(
+        `[attkro] ${label}: filter form detected but discoverSearchForm() found no named fields — HTML may use a different form layout. url=${finalUrl}`
+      );
+    }
+  }
+
+  const title =
+    html.match(/<title[^>]*>\s*([^<]*)\s*<\/title>/i)?.[1]?.trim() ??
+    '(no <title>)';
+  return { html, url: finalUrl, status: getRes.status, title, formSubmitted };
+}
+
+/**
+ * Debug visibility: log exactly what we saw when a section parsed 0 rows,
+ * so field-name drift or layout changes are immediately diagnosable.
+ */
+function debugRows(label: string, rows: number, page: PageResult): void {
+  if (rows > 0) return;
+  console.warn(
+    `[attkro] ${label}: 0 parsed rows | title="${page.title}" | HTTP ${page.status} | ` +
+      `formSubmitted=${page.formSubmitted} | url=${page.url}`
+  );
 }
 
 function parseAll(
-  pages: { html: string; url: string }[],
+  pages: PageResult[],
   meta: Pick<ErpSnapshot, 'academicYear' | 'semester'>
 ): ErpSnapshot {
   const docs = pages.map((p) => new JSDOM(p.html, { url: p.url }).window.document);
   const identity = parseIdentity(docs[0], pages[0].url);
   const { summary, results } = parseMyCgpa(docs[4] ?? docs[0]);
+  const attendance = parseAttendanceRegister(docs[1] ?? docs[0]);
+  const timetable = parseStudentTimetable(docs[2] ?? docs[0]);
+  const seating = parseSeatingPlan(docs[3] ?? docs[0]);
   const snap: ErpSnapshot = {
     identity,
     ...meta,
-    attendance: parseAttendanceRegister(docs[1] ?? docs[0]),
-    timetable: parseStudentTimetable(docs[2] ?? docs[0]),
-    seating: parseSeatingPlan(docs[3] ?? docs[0]),
+    attendance,
+    timetable,
+    seating,
     results,
     cgpa: summary,
     syncedAt: new Date().toISOString(),
   };
+  // Zero-row diagnostics — never fail silently on an empty section.
+  debugRows('attendance', attendance.length, pages[1]);
+  debugRows('timetable', timetable.length, pages[2]);
+  debugRows('seating', seating.length, pages[3]);
+  debugRows('cgpa-results', results.length, pages[4]);
   return snap;
 }
 
@@ -166,16 +274,20 @@ app.post('/api/sync', async (req: Request, res: Response) => {
       // Deliberate: `credentials` is scoped here and never logged or stored.
     }
 
-    const urls = [
-      ERP_ROUTES.identity,
-      attendanceUrl(academicYear, semester),
-      ERP_ROUTES.timetable,
-      ERP_ROUTES.seating,
-      ERP_ROUTES.cgpa,
-    ];
-    const pages = await Promise.all(
-      urls.map(async (u) => ({ html: await erpFetch(u, sessionCookie), url: u }))
-    );
+    const filters = { academicYear, semester };
+    const pages = await Promise.all([
+      fetchDataPage('identity', ERP_ROUTES.identity, sessionCookie, filters),
+      fetchDataPage(
+        'attendance',
+        ERP_ROUTES.attendance,
+        sessionCookie,
+        filters,
+        attendanceUrl(academicYear, semester)
+      ),
+      fetchDataPage('timetable', ERP_ROUTES.timetable, sessionCookie, filters),
+      fetchDataPage('seating', ERP_ROUTES.seating, sessionCookie, filters),
+      fetchDataPage('cgpa', ERP_ROUTES.cgpa, sessionCookie, filters),
+    ]);
     const snap = parseAll(pages, { academicYear, semester });
     res.json(snap);
   } catch (err) {
@@ -412,16 +524,21 @@ app.post('/api/erp/login', async (req: Request, res: Response) => {
     }
 
     // Success: fetch + parse all 5 ERP pages with the authenticated cookies.
-    const urls = [
-      ERP_ROUTES.identity,
-      attendanceUrl(academicYear, semester),
-      ERP_ROUTES.timetable,
-      ERP_ROUTES.seating,
-      ERP_ROUTES.cgpa,
-    ];
-    const pages = await Promise.all(
-      urls.map(async (u) => ({ html: await erpFetch(u, cookieHeader(cookies)), url: u }))
-    );
+    // Each page submits its own year/semester search form when needed.
+    const filters = { academicYear, semester };
+    const pages = await Promise.all([
+      fetchDataPage('identity', ERP_ROUTES.identity, cookieHeader(cookies), filters),
+      fetchDataPage(
+        'attendance',
+        ERP_ROUTES.attendance,
+        cookieHeader(cookies),
+        filters,
+        attendanceUrl(academicYear, semester)
+      ),
+      fetchDataPage('timetable', ERP_ROUTES.timetable, cookieHeader(cookies), filters),
+      fetchDataPage('seating', ERP_ROUTES.seating, cookieHeader(cookies), filters),
+      fetchDataPage('cgpa', ERP_ROUTES.cgpa, cookieHeader(cookies), filters),
+    ]);
     const snap = parseAll(pages, { academicYear, semester });
     res.json(snap);
   } catch (err) {

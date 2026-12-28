@@ -113,6 +113,21 @@ export default function App() {
     return off;
   }, []);
 
+  // Quick year/semester switcher (dashboard header). Demo mode reloads demo
+  // data for the new term; live mode re-runs the stateless ERP login —
+  // remembered credentials auto-fill it, so only a fresh CAPTCHA code is
+  // needed (CAPTCHA-only renewal).
+  const switchTerm = (y: string, s: string) => {
+    setYear(y);
+    setSem(s);
+    if (demo) {
+      void load(y, s);
+    } else {
+      setSnap(null);
+      setConnected(false);
+    }
+  };
+
   // Direct ERP login result (stateless captcha relay).
   const onErpLogin = useCallback((s: ErpSnapshot) => {
     setSnap(s);
@@ -196,21 +211,47 @@ export default function App() {
           <div>
             <h1 className="text-lg font-bold leading-tight">Attend Kro</h1>
             <p className="text-xs text-slate-400">
-              {snap.identity.universityId} · {snap.identity.name} · {snap.academicYear} · {snap.semester}
+              {snap.identity.universityId} · {snap.identity.name}
             </p>
           </div>
         </div>
-        <button
-          className="text-xs text-slate-400 hover:text-slate-200"
-          title="Sign out / switch semester or demo"
-          onClick={() => {
-            void clearCreds();
-            setSnap(null);
-            setConnected(false);
-          }}
-        >
-          {badge || (syncing ? 'Syncing…' : 'Tap to Refresh')}
-        </button>
+        <div className="flex items-center gap-2">
+          {/* Quick year/semester switcher */}
+          <div className="flex items-center gap-1 rounded-xl bg-surface-card px-2 py-1 ring-1 ring-white/5">
+            <select
+              value={year}
+              onChange={(e) => switchTerm(e.target.value, sem)}
+              className="cursor-pointer rounded-lg bg-transparent px-1 py-0.5 text-xs font-semibold text-slate-300 outline-none"
+              title="Academic Year"
+            >
+              {ACADEMIC_YEARS.map((y) => (
+                <option key={y} value={y} className="bg-slate-900">{y}</option>
+              ))}
+            </select>
+            <span className="text-slate-600">·</span>
+            <select
+              value={sem}
+              onChange={(e) => switchTerm(year, e.target.value)}
+              className="cursor-pointer rounded-lg bg-transparent px-1 py-0.5 text-xs font-semibold text-slate-300 outline-none"
+              title="Semester"
+            >
+              {SEMESTERS.map((s) => (
+                <option key={s} value={s} className="bg-slate-900">{s}</option>
+              ))}
+            </select>
+          </div>
+          <button
+            className="text-xs text-slate-400 hover:text-slate-200"
+            title="Sign out / switch semester or demo"
+            onClick={() => {
+              void clearCreds();
+              setSnap(null);
+              setConnected(false);
+            }}
+          >
+            {badge || (syncing ? 'Syncing…' : 'Tap to Refresh')}
+          </button>
+        </div>
       </header>
 
       {/* Tabs */}
@@ -392,6 +433,27 @@ function SignIn(props: {
             </button>
           </div>
         </label>
+
+        {/* Academic Year / Semester — picked before login so all 5 ERP sections
+            are fetched for the exact term requested. */}
+        <div className="grid grid-cols-2 gap-3">
+          <label className="text-xs font-semibold text-slate-400">
+            Academic Year
+            <select value={props.year} onChange={(e) => props.setYear(e.target.value)} className="input mt-1">
+              {ACADEMIC_YEARS.map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-xs font-semibold text-slate-400">
+            Semester
+            <select value={props.sem} onChange={(e) => props.setSem(e.target.value)} className="input mt-1">
+              {SEMESTERS.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </label>
+        </div>
 
         {/* Security verification (CAPTCHA) */}
         <div>

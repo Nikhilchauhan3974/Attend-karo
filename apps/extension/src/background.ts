@@ -19,9 +19,13 @@
 //     exactly which sections failed.
 
 import {
+  attendanceUrl,
   CgpaSummary,
   demoSnapshot,
+  discoverSearchForm,
   ERP_ROUTES,
+  hasDataTable,
+  needsFormSubmit,
   parseAttendanceRegister,
   parseIdentity,
   parseMyCgpa,
@@ -74,6 +78,76 @@ async function getPage(url: string): Promise<string> {
   return html;
 }
 
+/**
+ * Fetch a data route, submitting its year/semester search form when a plain
+ * GET only returns an empty filter form (the real KL ERP behavior for the
+ * attendance register, timetable, seating and CGPA routes).
+ *
+ * 1. GET the route with the authenticated browser session.
+ * 2. If the HTML has a <select> filter form but no data table, discover the
+ *    form (action, method, _csrf, matched option values) and submit it.
+ * 3. Return the HTML that finally carries the data.
+ */
+async function fetchDataPage(
+  label: string,
+  routeUrl: string,
+  filters: { academicYear: string; semester: string },
+  fallbackUrl?: string
+): Promise<string> {
+  let html = await getPage(routeUrl);
+  let url = routeUrl;
+
+  if (needsFormSubmit(html)) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const form = discoverSearchForm(doc, url, filters);
+    if (form) {
+      const query = new URLSearchParams(form.fields).toString();
+      const target =
+        form.method === 'GET'
+          ? `${form.action}${form.action.includes('?') ? '&' : '?'}${query}`
+          : form.action;
+      console.log(
+        `[AttendKro] ${label}: empty filter form → submitting (${form.method}) ${target}`
+      );
+      const res = await fetch(target, {
+        method: form.method === 'GET' ? 'GET' : 'POST',
+        credentials: 'include',
+        redirect: 'follow',
+        headers: {
+          Accept: 'text/html',
+          ...(form.method !== 'GET'
+            ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+            : {}),
+          Referer: url,
+        },
+        body: form.method !== 'GET' ? query : undefined,
+      });
+      console.log(`[AttendKro] ${label} form submitted:`, res.status);
+      if (res.ok) {
+        html = await res.text();
+        url = res.url || target;
+      }
+      // Fallback: e.g. attendance also works via GET query params.
+      if (fallbackUrl && !hasDataTable(html)) {
+        const fb = await getPage(fallbackUrl);
+        if (hasDataTable(fb)) {
+          html = fb;
+          url = fallbackUrl;
+        }
+      }
+    } else {
+      console.warn(
+        `[AttendKro] ${label}: filter form detected but no named fields discovered (url=${url})`
+      );
+    }
+  } else if (!hasDataTable(html)) {
+    const title = html.match(/<title[^>]*>\s*([^<]*)\s*<\/title>/i)?.[1] ?? '';
+    console.warn(
+      `[AttendKro] ${label}: 0 data rows | title="${title}" | url=${url}`
+    );
+  }
+  return html;
+}
 /**
  * Append Academicyear and Semesterid params to an attendance URL
  * when the discovered sidebar link doesn't already have them.
@@ -136,7 +210,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     urls.forEach((u, i) => console.log(`[AttendKro] ${labels[i]} → ${u}`));
 
     // Fetch all 5 pages independently — one 404 must NOT kill the other 4.
-    const settled = await Promise.allSettled(urls.map(getPage));
+    // Data routes that return an empty year/semester filter form are
+    // automatically submitted (attendance / timetable / seating / cgpa).
+    const filters = { academicYear: yr, semester: sem };
+    const settled = await Promise.allSettled([
+      getPage(urls[0]),
+      fetchDataPage(
+        'attendance',
+        urls[1],
+        filters,
+        attendanceUrl(yr, sem)
+      ),
+      fetchDataPage('timetable', urls[2], filters),
+      fetchDataPage('seating', urls[3], filters),
+      fetchDataPage('cgpa', urls[4], filters),
+    ]);
 
     const htmls: (string | null)[] = [null, null, null, null, null];
     const failures: string[] = [];
