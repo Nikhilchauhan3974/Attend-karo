@@ -45,6 +45,8 @@ export interface SeatingPlan {
   examSlot: 'am' | 'mn';
   courseCode: string;
   roomNo: string;
+  /** Createon / created-at column when the ERP page carries one. */
+  createon?: string;
 }
 
 export interface ResultRow {

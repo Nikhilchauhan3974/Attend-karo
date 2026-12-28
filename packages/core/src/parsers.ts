@@ -289,7 +289,11 @@ function normalizeTime(t: string): string {
 
 /**
  * 4) Exam Seating Room —
- * index.php?r=examsection%2Fexam_invigilator_student_room_allotment_info%2Fstud_my_seating_plan
+ * index.php?r=examsection%2Fexam-invigilator-student-room-allotment-info%2Fstud_my_seating_plan
+ *
+ * Columns: Ref.Id | Exam Date | Exam Type | Exam Slot | Course Code | Room No | Createon
+ * Uses header-based column mapping when a header row is present (robust to the
+ * exact KL layout) and falls back to positional heuristics otherwise.
  */
 export function parseSeatingPlan(doc: Dom): SeatingPlan[] {
   const plans: SeatingPlan[] = [];
@@ -297,47 +301,98 @@ export function parseSeatingPlan(doc: Dom): SeatingPlan[] {
 
   for (const table of tables) {
     const rows = Array.from(table.querySelectorAll('tr'));
-    for (const row of rows) {
-      const cells = Array.from(row.cells).map((c) =>
+    // Locate the header row so we can map columns by name when available.
+    let headerIdx = -1;
+    let col: Record<string, number> = {};
+    for (let i = 0; i < rows.length; i++) {
+      const cells = Array.from(rows[i].cells).map((c) =>
+        (c.textContent || '').trim().toUpperCase()
+      );
+      if (!cells.some((c) => /REF|EXAM\s*DATE|ROOM/.test(c))) continue;
+      headerIdx = i;
+      cells.forEach((txt, ci) => {
+        if (/^REF|REF\.?\s*ID/i.test(txt)) col.ref = ci;
+        else if (/EXAM\s*DATE|EXAM\s*DAY/i.test(txt)) col.date = ci;
+        else if (/EXAM\s*TYPE/i.test(txt)) col.type = ci;
+        else if (/EXAM\s*SLOT|^SLOT/i.test(txt)) col.slot = ci;
+        else if (/COURSE\s*CODE|^CODE/i.test(txt)) col.code = ci;
+        else if (/ROOM/i.test(txt)) col.room = ci;
+        else if (/CREATE/i.test(txt)) col.createon = ci;
+      });
+      break;
+    }
+
+    const start = headerIdx >= 0 ? headerIdx + 1 : 0;
+    for (let i = start; i < rows.length; i++) {
+      const cells = Array.from(rows[i].cells).map((c) =>
         (c.textContent || '').trim()
       );
-      if (cells.length < 4) continue;
+      if (cells.length < 3) continue;
       const joined = cells.join(' | ').toUpperCase();
       if (!/(IN SEMESTER|END SEMESTER)/.test(joined)) continue;
 
-      const refId = cells.find((c) => c) ?? '';
-      const examType: SeatingPlan['examType'] =
-        joined.includes('END SEMESTER') ? 'End Semester' : 'In Semester';
-      const slot: SeatingPlan['examSlot'] =
-        /MORN|(\bMN\b)|(\bAM\b).*?(?!\w)/.test(joined.replace(/END SEMESTER/g, '').replace(/IN SEMESTER/g, ''))
-          ? /AM/i.test(joined) && !/MORNING|MN/.test(joined)
-            ? 'am'
-            : /MN|AFTERNOON/i.test(joined)
-              ? 'mn'
-              : 'am'
-          : /AM/i.test(joined) ? 'am' : 'mn';
+      const g = (key: string, fb: number): string =>
+        cells[col[key] ?? fb] ?? cells[fb] ?? '';
 
-      const dateM = cells
-        .join(' ')
-        .match(/\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4})\b/);
+      const refId = g('ref', 0);
+      const examType: SeatingPlan['examType'] = joined.includes('END SEMESTER')
+        ? 'End Semester'
+        : 'In Semester';
+      const slotCell = (g('slot', 3) || '').toUpperCase();
+      const examSlot: SeatingPlan['examSlot'] = /\bMN\b|AFTERNOON/i.test(slotCell)
+        ? 'mn'
+        : 'am';
+      const dateCell = g('date', 1);
+      const dateM =
+        dateCell.match(/\b(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4})\b/) ??
+        cells.join(' ').match(/\b(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4})\b/);
       const examDate = dateM ? dateM[1] : '';
-
+      const codeCell = g('code', 4);
       const courseCode =
-        joined.match(/\b([A-Z]{2,3}\s?C\s?\d{2,4}|[A-Z]{2,3}\d{2,4})\b/)?.[1].replace(/\s+/g, '') ?? '';
+        (codeCell.match(/\b([A-Z]{2,3}\s?C\s?\d{2,4}|[A-Z]{2,3}\d{2,4})\b/)?.[1] ??
+          joined.match(/\b([A-Z]{2,3}\s?C\s?\d{2,4}|[A-Z]{2,3}\d{2,4})\b/)?.[1] ??
+          '').replace(/\s+/g, '');
+      const roomCell = g('room', 5).toUpperCase();
       const roomNo =
-        joined.match(/\b(ROOM|RM)\.?\s*([A-Z0-9\-\/]+)/i)?.[2]?.toUpperCase() ??
-        cells.find((c) => /^[A-Z]{1,4}[-]?\d{1,4}$/.test(c.toUpperCase()))?.toUpperCase() ??
-        '';
+        (roomCell.match(/\b([A-Z]{1,4}[\-]?\d{1,4})\b/)?.[1] ??
+          cells.find((c) => /^[A-Z]{1,4}[\-]?\d{1,4}$/.test(c.toUpperCase())) ??
+          '').toUpperCase();
+      const createon = g('createon', cells.length - 1);
 
-      plans.push({ refId, examDate, examType, examSlot: slot, courseCode, roomNo });
+      plans.push({ refId, examDate, examType, examSlot, courseCode, roomNo, createon });
     }
   }
   return plans;
 }
 
+/** Merge seating rows from multiple paginated pages, deduplicating on refId+course. */
+export function mergeSeatingPlans(pages: SeatingPlan[][]): SeatingPlan[] {
+  const seen = new Set<string>();
+  const out: SeatingPlan[] = [];
+  for (const list of pages) {
+    for (const p of list) {
+      const key = `${p.refId}|${p.courseCode}|${p.examDate}|${p.roomNo}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
 /**
  * 5) My CGPA & Results —
  * index.php?r=studentinfo%2Fstudentendexamresult%2Fsearchgetmycgpa
+ *
+ * Summary banner: Registered Credits, Result Declared Credits, Obtained
+ * Credits, Result Awaiting Credits, Cumulative, CGPA.
+ * Results table ("SEM END EXAM RESULT") columns:
+ * Course Code | Course Name | Grade | Grade Point | Credits | Promotion |
+ * Reg Academic Year | Reg Sem.
+ *
+ * Pagination is handled at the fetch layer (relay / extension): each page is
+ * parsed with this function and the `results` arrays are merged with
+ * `mergeCgpaResults()`. This function parses a single page.
  */
 export function parseMyCgpa(doc: Dom): { summary: CgpaSummary; results: ResultRow[] } {
   const text = doc.body ? (doc.body.textContent || '') : '';
@@ -347,63 +402,93 @@ export function parseMyCgpa(doc: Dom): { summary: CgpaSummary; results: ResultRo
   };
 
   const registeredCredits = num(/Registered\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i);
-  const declaredCredits = num(/Result\s*Declared\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i);
+  const declaredCredits =
+    num(/Result\s*Declared\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i) ||
+    num(/Declared\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i);
   const obtainedCredits = num(/Obtained\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i);
   const awaitingCredits = num(/(?:Result\s*)?Awaiting\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i);
   const cumulativeCredits = num(/Cumulative\s*Credits?\s*[:\s]+(\d+(?:\.\d+)?)/i) || registeredCredits;
-  const cgpa = num(/(?:CGPA|Cumulative\s*GPA|CGPA\s*[:\s]+)\s*[:\s]*([0-9](?:\.\d{1,2})?)/i);
+  const cgpa =
+    num(/(?:CGPA|Cumulative\s*GPA)\s*[:\s]*([0-9](?:\.\d{1,2})?)/i) ||
+    num(/\b([0-9]\.\d{2})\s*(?:CGPA|GPA)/i) ||
+    num(/CGPA\s*[:\s]+([0-9](?:\.\d{1,2})?)/i);
+
+  const summary: CgpaSummary = {
+    registeredCredits,
+    declaredCredits,
+    obtainedCredits,
+    awaitingCredits,
+    cumulativeCredits,
+    cgpa,
+  };
 
   const results: ResultRow[] = [];
   const tables = Array.from(doc.querySelectorAll('table'));
+
   for (const table of tables) {
     const rows = Array.from(table.querySelectorAll('tr'));
-    for (const row of rows) {
-      const cells = Array.from(row.cells).map((c) => (c.textContent || '').trim());
-      const joined = cells.join(' ').toUpperCase();
-      if (!joined) continue;
-      // Header row or summary row?
-      if (/COURSE\s*CODE/.test(joined) && /GRADE/.test(joined)) continue;
-      const codeM = joined.match(/\b([A-Z]{2,3}\s?C\s?\d{2,4}|[A-Z]{2,3}\d{2,4})\b/);
-      if (!codeM) continue;
+    // Find the header row of a results table (must carry a "Course Code" cell).
+    let headerIdx = -1;
+    let col: Record<string, number> = {};
+    for (let i = 0; i < rows.length; i++) {
+      const cells = Array.from(rows[i].cells).map((c) =>
+        (c.textContent || '').trim().toUpperCase()
+      );
+      if (!cells.some((c) => /COURSE\s*CODE/i.test(c))) continue;
+      headerIdx = i;
+      cells.forEach((txt, ci) => {
+        if (/COURSE\s*NAME|^NAME/i.test(txt) && !/CODE/i.test(txt)) col.name = ci;
+        else if (/COURSE\s*CODE|^CODE/i.test(txt)) col.code = ci;
+        else if (/GRADE\s*POINT|GRADE\s*PT|^GRADEPOINT/i.test(txt)) col.gp = ci;
+        else if (/^GRADE$/i.test(txt)) col.grade = ci;
+        else if (/^CREDITS?$/i.test(txt)) col.credits = ci;
+        else if (/PROMOT/i.test(txt)) col.promotion = ci;
+        else if (/REG.*YEAR|ACAD.*YEAR|^YEAR/i.test(txt)) col.year = ci;
+        else if (/REG.*SEM|SEMESTER|^SEM/i.test(txt)) col.sem = ci;
+      });
+      break;
+    }
+    if (headerIdx < 0) continue; // not a results table
 
-      const gradeM = joined.match(/\b([OABCDPF])(?:\b|\s|\/)/);
-      const gpM = cells.find((c) => /^([0-9])\.[0-9]+$/.test(c)) || '';
-      const creditsM = cells.find((c) => /^(\d{1,2})$/.test(c)) ?? '';
-      const gp = parseFloat(gpM) || (gradeM ? GRADE_MAP[gradeM[1]] ?? 0 : 0);
-
-      // Course name: the second cell usually.
-      const codeRaw = codeM[1] ?? '';
-      let courseName = '';
-      const idx = cells.findIndex((c) => c.toUpperCase() === codeRaw.replace(/\s+/g, ''));
-      if (idx >= 0 && idx + 1 < cells.length) courseName = cells[idx + 1];
-
-      const regSemM = joined.match(/\b((O|E)VEN|ODD|SUMMER|TERM[ /]?\d)\s*(SEM(ESTER)?)?/i);
-      const regYearM = cells.find((c) => /^\d{4}\s?[-\/]\s?\d{4}$/.test(c)) || '';
-
+    for (let i = headerIdx + 1; i < rows.length; i++) {
+      const cells = Array.from(rows[i].cells).map((c) =>
+        (c.textContent || '').trim()
+      );
+      if (cells.every((c) => !c)) continue;
+      const get = (key: string, fb: number): string =>
+        cells[col[key] ?? fb] ?? cells[fb] ?? '';
+      const courseCode = get('code', 0).replace(/\s+/g, '');
+      if (!/[A-Z0-9]/.test(courseCode) || /^COURSE$/i.test(courseCode)) continue;
+      const grade = ((get('grade', 2).match(/[OABCDPF]/) ?? [''])[0] || '').toUpperCase();
+      const gp = parseFloat(get('gp', 3)) || (grade ? GRADE_MAP[grade] ?? 0 : 0);
       results.push({
-        courseCode: codeRaw.replace(/\s+/g, ''),
-        courseName,
-        grade: gradeM ? gradeM[1] : '',
+        courseCode,
+        courseName: get('name', 1),
+        grade,
         gradePoint: gp,
-        credits: parseFloat(creditsM) || 0,
-        promotion: /PROMOTED|PASSED/i.test(joined) ? 'Promoted' : 'Not Applicable',
-        regAcademicYear: regYearM,
-        regSem: regSemM ? regSemM[1] : '',
+        credits: parseFloat(get('credits', 4)) || 0,
+        promotion: get('promotion', 5),
+        regAcademicYear: get('year', 6),
+        regSem: get('sem', 7),
       });
     }
   }
 
-  return {
-    summary: {
-      registeredCredits,
-      declaredCredits,
-      obtainedCredits,
-      awaitingCredits,
-      cumulativeCredits,
-      cgpa,
-    },
-    results,
-  };
+  return { summary, results };
 }
 
+/** Merge per-page result rows, deduplicating on course+year+sem. */
+export function mergeCgpaResults(pages: ResultRow[][]): ResultRow[] {
+  const seen = new Set<string>();
+  const out: ResultRow[] = [];
+  for (const list of pages) {
+    for (const r of list) {
+      const key = `${r.courseCode}|${r.regAcademicYear}|${r.regSem}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(r);
+    }
+  }
+  return out;
+}
 const GRADE_MAP: Record<string, number> = { O: 10, A: 9, B: 8, C: 7, D: 6, P: 5, F: 0 };

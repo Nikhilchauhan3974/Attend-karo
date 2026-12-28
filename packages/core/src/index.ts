@@ -7,5 +7,6 @@ export * from './gpa.js';
 export * from './ics.js';
 export * from './room.js';
 export * from './parsers.js';
+export * from './pagination.js';
 export * from './demo.js';
 export * from './sync.js';

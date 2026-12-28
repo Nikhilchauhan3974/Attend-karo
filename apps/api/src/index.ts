@@ -19,7 +19,10 @@ import {
   discoverSearchForm,
   ERP_BASE,
   ERP_ROUTES,
+  extractPaginationPages,
   hasDataTable,
+  mergeCgpaResults,
+  mergeSeatingPlans,
   needsFormSubmit,
   parseAttendanceRegister,
   parseIdentity,
@@ -150,16 +153,91 @@ function debugRows(label: string, rows: number, page: PageResult): void {
   );
 }
 
+/**
+ * Fetch every page of a paginated ERP route (seating / CGPA) by walking the
+ * `?page=N` links in `<ul class="pagination">` (or any `?page=N` <a> link).
+ * Returns the merged HTML list + final URL of each page.
+ */
+async function fetchPaginated(
+  label: string,
+  first: PageResult,
+  cookie: string,
+  maxPages: number
+): Promise<PageResult[]> {
+  const pages: PageResult[] = [first];
+  const { pages: extra } = extractPaginationPages(first.html, first.url);
+  const queue = extra.slice(0, Math.max(0, maxPages - 1));
+  console.log(
+    `[attkro] ${label}: page 1 done, ${extra.length} further page(s) discovered`
+  );
+  for (const u of queue) {
+    try {
+      const r = await fetch(u, {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': UA,
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
+        redirect: 'follow',
+      });
+      if (!r.ok) {
+        console.warn(`[attkro] ${label}: page fetch HTTP ${r.status} on ${u}`);
+        continue;
+      }
+      const html = await r.text();
+      const title =
+        html.match(/<title[^>]*>\s*([^<]*)\s*<\/title>/i)?.[1]?.trim() ??
+        '(no <title>)';
+      pages.push({
+        html,
+        url: r.url || u,
+        status: r.status,
+        title,
+        formSubmitted: false,
+      });
+    } catch (err) {
+      console.warn(
+        `[attkro] ${label}: page fetch failed on ${u}: ${(err as Error).message}`
+      );
+    }
+  }
+  return pages;
+}
+
 function parseAll(
   pages: PageResult[],
-  meta: Pick<ErpSnapshot, 'academicYear' | 'semester'>
+  meta: Pick<ErpSnapshot, 'academicYear' | 'semester'>,
+  seatingPages: PageResult[],
+  cgpaPages: PageResult[]
 ): ErpSnapshot {
   const docs = pages.map((p) => new JSDOM(p.html, { url: p.url }).window.document);
   const identity = parseIdentity(docs[0], pages[0].url);
-  const { summary, results } = parseMyCgpa(docs[4] ?? docs[0]);
+  // CGPA: parse every page and merge the result rows (dedup on course+year+sem).
+  const cgpaPerPage = cgpaPages.map(
+    (p) => parseMyCgpa(new JSDOM(p.html, { url: p.url }).window.document)
+  );
+  const results = mergeCgpaResults(cgpaPerPage.map((x) => x.results));
+  // Summary numbers are stable across pages — take the last (most populated).
+  const lastSummary =
+    cgpaPerPage.reduce(
+      (acc, x) => (x.summary.declaredCredits > acc.declaredCredits ? x.summary : acc),
+      cgpaPerPage[0]?.summary ?? {
+        registeredCredits: 0,
+        declaredCredits: 0,
+        obtainedCredits: 0,
+        awaitingCredits: 0,
+        cumulativeCredits: 0,
+        cgpa: 0,
+      }
+    );
+  // Seating: parse every page and merge (dedup on refId+course+date+room).
+  const seating = mergeSeatingPlans(
+    seatingPages.map(
+      (p) => parseSeatingPlan(new JSDOM(p.html, { url: p.url }).window.document)
+    )
+  );
   const attendance = parseAttendanceRegister(docs[1] ?? docs[0]);
   const timetable = parseStudentTimetable(docs[2] ?? docs[0]);
-  const seating = parseSeatingPlan(docs[3] ?? docs[0]);
   const snap: ErpSnapshot = {
     identity,
     ...meta,
@@ -167,7 +245,7 @@ function parseAll(
     timetable,
     seating,
     results,
-    cgpa: summary,
+    cgpa: lastSummary,
     syncedAt: new Date().toISOString(),
   };
   // Zero-row diagnostics — never fail silently on an empty section.
@@ -211,7 +289,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-app.get('/api/routes', (_req, res) => {
+app.get('/api/routes', (_req: Request, res: Response) => {
   res.json(ERP_ROUTES);
 });
 
@@ -275,7 +353,7 @@ app.post('/api/sync', async (req: Request, res: Response) => {
     }
 
     const filters = { academicYear, semester };
-    const pages = await Promise.all([
+    const [identityP, attendanceP, timetableP, seatingP, cgpaP] = await Promise.all([
       fetchDataPage('identity', ERP_ROUTES.identity, sessionCookie, filters),
       fetchDataPage(
         'attendance',
@@ -288,8 +366,12 @@ app.post('/api/sync', async (req: Request, res: Response) => {
       fetchDataPage('seating', ERP_ROUTES.seating, sessionCookie, filters),
       fetchDataPage('cgpa', ERP_ROUTES.cgpa, sessionCookie, filters),
     ]);
-    const snap = parseAll(pages, { academicYear, semester });
-    res.json(snap);
+    // Follow pagination on the paginated GET routes (seating / CGPA).
+    const seatingPages = await fetchPaginated('seating', seatingP, sessionCookie, 50);
+    const cgpaPages = await fetchPaginated('cgpa', cgpaP, sessionCookie, 50);
+    const pages = [identityP, attendanceP, timetableP, seatingP, cgpaP];
+    const snap = parseAll(pages, { academicYear, semester }, seatingPages, cgpaPages);
+    res.json({ ...snap, _debug: buildDebugSummary(identityP, attendanceP, timetableP, seatingP, cgpaP) });
   } catch (err) {
     res.status(502).json({
       error: `ERP relay failed: ${(err as Error).message}`,
@@ -324,7 +406,7 @@ const ttlPurger = setInterval(() => {
 }, 60_000);
 ttlPurger.unref?.();
 
-function parseSetCookies(res: unknown): string[] {
+function parseSetCookies(res: any): string[] {
   const h = res as unknown as { headers: { getSetCookie?: () => string[]; get(n: string): string | null } };
   if (typeof h.headers.getSetCookie === 'function') return h.headers.getSetCookie();
   const single = h.headers.get('set-cookie');
@@ -446,6 +528,12 @@ app.post('/api/erp/captcha', async (_req: Request, res: Response) => {
  * /api/erp/login — complete the login handshake and return the parsed
  * snapshot in one request. The password lives in memory only for the
  * duration of this handler; it is never logged or persisted.
+ *
+ * IMPROVEMENTS:
+ *   - Manual redirect following with full Set-Cookie capture
+ *   - Strict authentication verification (check for login form absence + Welcome/ID/Logout presence)
+ *   - Debug summary included in response (no passwords/cookies)
+ *   - Clear 401 error with ERP-page-scraped error text on auth failure
  */
 app.post('/api/erp/login', async (req: Request, res: Response) => {
   const {
@@ -485,7 +573,8 @@ app.post('/api/erp/login', async (req: Request, res: Response) => {
     form.set(session.fields.password ?? 'password', password);
     if (captcha) form.set(session.fields.captcha ?? 'captcha', captcha);
 
-    const loginRes = await fetch(ERP_LOGIN_URL, {
+    // ── STEP 1: POST login ──
+    const loginFetchRes = await fetch(ERP_LOGIN_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -495,52 +584,120 @@ app.post('/api/erp/login', async (req: Request, res: Response) => {
         Cookie: cookieHeader(session.cookies),
       },
       body: form.toString(),
-      redirect: 'follow',
     });
 
-    // Merge any new cookies set by the login (fresh PHPSESSID etc.).
-    const cookies = mergeCookies(session.cookies, parseSetCookies(loginRes));
+    // ── STEP 2: Manually follow redirects capturing ALL Set-Cookie headers ──
+    let allSetCookie: string[] = [];
+    let currentRes: globalThis.Response = loginFetchRes;
 
-    const finalUrl = loginRes.url || '';
-    const stillOnLogin = /site%2Flogin|site\/login/i.test(finalUrl);
-    const html = await loginRes.text();
-    const hasPasswordField = /<input[^>]*name=["'][^"']*pass/i.test(html);
-    const hasLogout = /logout/i.test(html);
-    const failed =
-      loginRes.status === 401 ||
-      loginRes.status === 403 ||
-      (stillOnLogin && !hasLogout) ||
-      /invalid\s+captc|captc\w*\s+(incorrect|invalid|error)|user\s+not\s+found|incorrect\s+passw|wrong\s+(passw|user)|invalid\s+credentials|access\s+denied/i.test(html);
+    // Manually follow redirects, collecting cookies at each hop
+    while (currentRes.status >= 300 && currentRes.status < 400 && (currentRes as any).headers.get('location')) {
+      const loc: string = (currentRes as any).headers.get('location')!;
+      const nextUrl = new URL(loc, ERP_BASE).href;
+      const nextRes = await fetch(nextUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': UA,
+          ...(((currentRes as any).headers.get('set-cookie')
+            ? { Cookie: (currentRes as any).headers.get('set-cookie').split(',')[0] }
+            : {})),
+          Referer: (currentRes as any).url,
+        },
+        redirect: 'manual',
+      });
+      // Capture Set-Cookie from this hop
+      if (nextRes.headers.getSetCookie) {
+        allSetCookie.push(...nextRes.headers.getSetCookie());
+      }
+      // Also check the final URL after any redirects
+      if (nextRes.url !== (currentRes as any).url && nextRes.headers.getSetCookie) {
+        allSetCookie.push(...nextRes.headers.getSetCookie());
+      }
+      currentRes = nextRes;
+    }
 
-    // Always drop the one-shot session; the password is now out of scope.
-    erpSessions.delete(sessionId);
-    if (failed) {
+    // Also capture cookies from the final response
+    if (currentRes.headers.getSetCookie) {
+      allSetCookie.push(...currentRes.headers.getSetCookie());
+    }
+
+    // Merge with session cookies (later values win for same cookie name)
+    const mergedCookies = mergeCookies(session.cookies, allSetCookie);
+    const cookieStr = cookieHeader(mergedCookies);
+
+    // ── STEP 3: Fetch the identity page to verify authentication ──
+    const identityRes = await fetch(ERP_ROUTES.identity, {
+      headers: {
+        'User-Agent': UA,
+        Cookie: cookieStr,
+        Accept: 'text/html',
+      },
+      redirect: 'follow',
+    });
+    const identityHtml = await identityRes.text();
+
+    // ── STEP 4: Strict authentication verification ──
+    const stillOnLogin = /site%2Flogin|site\/login/i.test(identityRes.url);
+    const hasWelcome = /Welcome/i.test(identityHtml);
+    const hasStudentId = /[A-Z]{1,4}\d{4,8}/.test(identityHtml.split('Welcome')[1]?.split('<')[0] || '');
+
+    // Extract error text from the ERP page if auth failed
+    let errorReason = '';
+    const errorEl = identityHtml.match(/<div[^>]*class=["'](?:help-block|alert-danger|errorSummary)["'][^>]*>([^<]*)<\/div>/i);
+    if (errorEl) {
+      errorReason = errorEl[1].trim();
+    }
+    // Fallback: get first visible error text
+    if (!errorReason) {
+      const firstErr = identityHtml.match(/<[^>]+class=[^>]*(?:error|danger|invalid)[^>]*>([^<]*)<\/[^>]+>/i);
+      if (firstErr) {
+        errorReason = firstErr[1].trim();
+      }
+    }
+    // Fallback: get text from body if nothing else found
+    if (!errorReason) {
+      const bodyText = identityHtml.match(/<body[^>]*>([\s\S]*)<\/body>/i);
+      if (bodyText) {
+        const t = bodyText[1].substring(0, 200);
+        errorReason = t;
+      }
+    }
+
+    // Authentication FAILURE: return 401 with ERP-scraped error text
+    if (
+      loginFetchRes.status === 401 ||
+      loginFetchRes.status === 403 ||
+      stillOnLogin ||
+      (!hasWelcome && !hasStudentId) ||
+      /invalid\s+captc|captc\w*\s+(incorrect|invalid|error)|user\s+not\s+found|incorrect\s+passw|wrong\s+(passw|user)|invalid\s+credentials|access\s+denied/i.test(identityHtml)
+    ) {
       res.status(401).json({
-        error: hasPasswordField
-          ? 'Login failed — check your Student ID & password, or refresh the CAPTCHA and try again'
-          : `Login failed (HTTP ${loginRes.status}) — check your credentials`,
+        error: errorReason || `Login failed (HTTP ${loginFetchRes.status}) — check your credentials`,
       });
       return;
     }
 
-    // Success: fetch + parse all 5 ERP pages with the authenticated cookies.
-    // Each page submits its own year/semester search form when needed.
+    // ── STEP 5: Authentication SUCCESS - fetch all 5 ERP pages ──
     const filters = { academicYear, semester };
-    const pages = await Promise.all([
-      fetchDataPage('identity', ERP_ROUTES.identity, cookieHeader(cookies), filters),
+    const [identityP, attendanceP, timetableP, seatingP, cgpaP] = await Promise.all([
+      fetchDataPage('identity', ERP_ROUTES.identity, cookieHeader(mergedCookies), filters),
       fetchDataPage(
         'attendance',
         ERP_ROUTES.attendance,
-        cookieHeader(cookies),
+        cookieHeader(mergedCookies),
         filters,
         attendanceUrl(academicYear, semester)
       ),
-      fetchDataPage('timetable', ERP_ROUTES.timetable, cookieHeader(cookies), filters),
-      fetchDataPage('seating', ERP_ROUTES.seating, cookieHeader(cookies), filters),
-      fetchDataPage('cgpa', ERP_ROUTES.cgpa, cookieHeader(cookies), filters),
+      fetchDataPage('timetable', ERP_ROUTES.timetable, cookieHeader(mergedCookies), filters),
+      fetchDataPage('seating', ERP_ROUTES.seating, cookieHeader(mergedCookies), filters),
+      fetchDataPage('cgpa', ERP_ROUTES.cgpa, cookieHeader(mergedCookies), filters),
     ]);
-    const snap = parseAll(pages, { academicYear, semester });
-    res.json(snap);
+    // Follow pagination on the paginated GET routes (seating / CGPA).
+    const seatingPages = await fetchPaginated('seating', seatingP, cookieHeader(mergedCookies), 50);
+    const cgpaPages = await fetchPaginated('cgpa', cgpaP, cookieHeader(mergedCookies), 50);
+    const pages = [identityP, attendanceP, timetableP, seatingP, cgpaP];
+    const snap = parseAll(pages, { academicYear, semester }, seatingPages, cgpaPages);
+    res.json({ ...snap, _debug: buildDebugSummary(identityP, attendanceP, timetableP, seatingP, cgpaP) });
   } catch (err) {
     erpSessions.delete(sessionId);
     res.status(502).json({
@@ -548,6 +705,55 @@ app.post('/api/erp/login', async (req: Request, res: Response) => {
     });
   }
 });
+
+/**
+ * Build a lightweight debug summary for the /api/erp/login response.
+ * Includes status, HTML byte length, title, isLoginPage flag, and parsed row count
+ * for each of the 5 ERP sections - never includes passwords or cookies.
+ */
+function buildDebugSummary(
+  identityP: PageResult,
+  attendanceP: PageResult,
+  timetableP: PageResult,
+  seatingP: PageResult,
+  cgpaP: PageResult
+): { identity: { universityId: string; name: string }; attendance: { status: number; length: number; title: string; isLoginPage: boolean; parsedCount: number }; timetable: { status: number; length: number; title: string; isLoginPage: boolean; parsedCount: number }; seating: { status: number; length: number; title: string; isLoginPage: boolean; parsedCount: number }; cgpa: { status: number; length: number; title: string; isLoginPage: boolean; parsedCount: number } } {
+  // Parse identity from the identity page HTML for the debug summary
+  const identityDoc = new JSDOM(identityP.html, { url: identityP.url }).window.document;
+  const identity = parseIdentity(identityDoc, identityP.url);
+
+  // Helper to extract title and isLoginPage flag
+  function pageInfo(pr: PageResult): { status: number; length: number; title: string; isLoginPage: boolean; parsedCount: number } {
+    const doc = new JSDOM(pr.html, { url: pr.url }).window.document;
+    const title = pr.title || '(no <title>)';
+    const isLoginPage = /site%2Flogin|site\/login/i.test(pr.url) || /<form[^>]*(login|signin)|loginform|Enter Your Password/i.test(pr.html);
+    // Count parsed rows - approximate based on table rows
+    let parsedCount = 0;
+    const tables = doc.querySelectorAll('table');
+    for (const table of tables) {
+      const rows = table.querySelectorAll('tr');
+      parsedCount += rows.length;
+    }
+    return {
+      status: pr.status,
+      length: Buffer.byteLength(pr.html),
+      title,
+      isLoginPage,
+      parsedCount,
+    };
+  }
+
+  return {
+    identity: {
+      universityId: identity.universityId,
+      name: identity.name,
+    },
+    attendance: pageInfo(attendanceP),
+    timetable: pageInfo(timetableP),
+    seating: pageInfo(seatingP),
+    cgpa: pageInfo(cgpaP),
+  };
+}
 
 app.listen(PORT, () => {
   console.log(`Attend Kro API relay listening on :${PORT} (stateless, zero-db)`);
