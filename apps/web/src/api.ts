@@ -79,4 +79,63 @@ export async function loadCache(year: string, sem: string): Promise<ErpSnapshot 
   return loadSnapshot<ErpSnapshot>(`${year}/${sem}`);
 }
 
+export interface ErpCaptcha {
+  sessionId: string;
+  captchaDataUrl: string; // '' when the ERP login form has no captcha
+  captchaRequired: boolean;
+}
+
+/**
+ * Step 1 of the direct-login flow: fetch the ERP login page through the
+ * stateless relay, which hands back a short-lived session id + CAPTCHA
+ * image. No credentials are involved yet, and the relay stores nothing.
+ */
+export async function fetchErpCaptcha(): Promise<ErpCaptcha> {
+  const res = await fetch(`${relayBase}/erp/captcha`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `CAPTCHA fetch failed (${res.status})`);
+  }
+  return (await res.json()) as ErpCaptcha;
+}
+
+/**
+ * Step 2: complete the login handshake. The password is sent to the relay
+ * once, used in-memory for the handshake only, and immediately discarded
+ * by the server. On success the relay returns the fully parsed snapshot.
+ */
+export async function fetchErpLogin(
+  args: {
+    sessionId: string;
+    studentId: string;
+    password: string;
+    captcha?: string;
+  },
+  year: string,
+  sem: string
+): Promise<ErpSnapshot> {
+  const res = await fetch(`${relayBase}/erp/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: args.sessionId,
+      studentId: args.studentId,
+      password: args.password,
+      captcha: args.captcha || undefined,
+      academicYear: year,
+      semester: sem,
+    }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body.error || `ERP login failed (${res.status})`);
+  }
+  const snap = body as ErpSnapshot;
+  await saveSnapshot(`${year}/${sem}`, snap, snap.syncedAt);
+  return snap;
+}
+
 export { ACADEMIC_YEARS, SEMESTERS, ERP_ROUTES };

@@ -11,10 +11,12 @@
 //   GET  /api/:year/:sem     — optional demo snapshot (no credentials)
 import express, { Request, Response } from 'express';
 import cors from 'cors';
+import crypto from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import {
   attendanceUrl,
   demoSnapshot,
+  ERP_BASE,
   ERP_ROUTES,
   parseAttendanceRegister,
   parseIdentity,
@@ -27,6 +29,8 @@ import {
 } from '@attend-kro/core';
 
 const PORT = Number(process.env.PORT ?? 4000);
+const UA = 'Mozilla/5.0 (AttendKro/1.0) AppleWebKit/537.36';
+const ERP_LOGIN_URL = `${ERP_BASE}/index.php?r=site%2Flogin`;
 
 /**
  * Login handshake: run inside Node's global fetch. We never write
@@ -67,15 +71,20 @@ function parseAll(
 }
 
 const app = express();
+const DEFAULT_CORS = ['https://attend-karo-navy.vercel.app', 'http://localhost:5173'];
+const ENV_CORS = (process.env.CORS_ORIGINS as string | undefined)
+  ?.split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+  ?? [];
+const ALLOWED_ORIGINS = [...new Set([...DEFAULT_CORS, ...ENV_CORS])];
+
 app.use(
   cors({
-    // Web + PWA + extension origins. Tighten in production via env.
+    // Web (Vercel) + local dev + extension origins. Extend via CORS_ORIGINS env.
     origin: (o, cb) => {
-      const allowed = (process.env.CORS_ORIGINS as string | undefined)
-        ?.split(',')
-        .map((s) => s.trim());
-      if (!allowed || allowed.length === 0 || !o) return cb(null, o);
-      allowed.includes(o) ? cb(null, o) : cb(new Error('CORS blocked'));
+      if (!o || ALLOWED_ORIGINS.includes(o)) return cb(null, true);
+      cb(new Error(`CORS blocked for ${o}`));
     },
   }),
   express.json({ limit: '256kb' })
@@ -173,6 +182,252 @@ app.post('/api/sync', async (req: Request, res: Response) => {
     res.status(502).json({
       error: `ERP relay failed: ${(err as Error).message}`,
       // No credential or cookie values in the error payload.
+    });
+  }
+});
+
+/**
+ * Stateless ERP captcha/login session store.
+ *
+ * Holds ONLY cookies + CSRF token + discovered form-field names — NEVER the
+ * student's password. Entries live in a Map with a 5-minute TTL and are
+ * purged on use, expiry, or process restart. Zero disk, zero DB.
+ */
+interface ErpLoginSession {
+  cookies: string[]; // raw set-cookie values from the login page GET
+  csrfName: string;
+  csrf: string;
+  fields: { username?: string; password?: string; captcha?: string };
+  createdAt: number;
+}
+const ERP_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const erpSessions = new Map<string, ErpLoginSession>();
+
+// Periodic TTL purge (kept in memory only; dies with the process by design).
+const ttlPurger = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of erpSessions) {
+    if (now - v.createdAt > ERP_SESSION_TTL_MS) erpSessions.delete(k);
+  }
+}, 60_000);
+ttlPurger.unref?.();
+
+function parseSetCookies(res: unknown): string[] {
+  const h = res as unknown as { headers: { getSetCookie?: () => string[]; get(n: string): string | null } };
+  if (typeof h.headers.getSetCookie === 'function') return h.headers.getSetCookie();
+  const single = h.headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+function cookieHeader(cookies: string[]): string {
+  return cookies.map((c) => c.split(';')[0]).join('; ');
+}
+
+/** Later Set-Cookie values win over earlier ones for the same cookie name. */
+function mergeCookies(base: string[], extra: string[]): string[] {
+  const map = new Map<string, string>();
+  for (const c of [...base, ...extra]) {
+    const name = c.split('=')[0].trim();
+    if (name) map.set(name, c.trim());
+  }
+  return [...map.values()];
+}
+
+/** Find the CSRF input (name containing "csrf") and return its name + value. */
+function extractCsrf(html: string): { name: string; value: string } | null {
+  const re = /<input\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const name = (tag.match(/name=["']([^"']*)["']/i) ?? [])[1] ?? '';
+    if (/csrf/i.test(name)) {
+      const value = (tag.match(/value=["']([^"']*)["']/i) ?? [])[1] ?? '';
+      return { name, value };
+    }
+  }
+  return null;
+}
+
+/**
+ * Discover the real login form field names from the login page HTML so we
+ * never guess (Yii form models can use e.g. `Login[username]`).
+ */
+function discoverFields(html: string) {
+  const re = /<input\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  const out: { username?: string; password?: string; captcha?: string } = {};
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const name = (tag.match(/name=["']([^"']+)["']/i) ?? [])[1];
+    const type = ((tag.match(/type=["']([^"']+)['"]?/i) ?? [])[1] ?? 'text').toLowerCase();
+    if (!name || ['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) continue;
+    if (/csrf/i.test(name)) continue;
+    const low = name.toLowerCase();
+    if (!out.captcha && /captcha|verify|secur|code/i.test(low)) out.captcha = name;
+    else if (!out.password && /pass/i.test(low)) out.password = name;
+    else if (!out.username && /user|student|unid|login|regi|matr/i.test(low)) out.username = name;
+  }
+  return out;
+}
+
+/** Find the captcha <img> src (relative or absolute) in the login HTML. */
+function extractCaptchaSrc(html: string): string | null {
+  const re = /<img\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const src = (m[0].match(/src=["']([^"']+)['"]?/i) ?? [])[1];
+    if (src && /captcha|secur|verify/i.test(src)) return src;
+  }
+  return null;
+}
+
+app.post('/api/erp/captcha', async (_req: Request, res: Response) => {
+  try {
+    const pageRes = await fetch(ERP_LOGIN_URL, {
+      headers: { 'User-Agent': UA, Accept: 'text/html' },
+      redirect: 'follow',
+    });
+    if (pageRes.status >= 400) {
+      throw new Error(`ERP login page HTTP ${pageRes.status}`);
+    }
+    const html = await pageRes.text();
+    const csrf = extractCsrf(html);
+    const session: ErpLoginSession = {
+      cookies: parseSetCookies(pageRes),
+      csrfName: csrf?.name ?? '_csrf',
+      csrf: csrf?.value ?? '',
+      fields: discoverFields(html),
+      createdAt: Date.now(),
+    };
+
+    // Fetch the captcha image (if the ERP renders one) → base64 data URL.
+    let captchaDataUrl = '';
+    const src = extractCaptchaSrc(html);
+    if (src) {
+      const imgUrl = new URL(src, ERP_BASE).href;
+      const imgRes = await fetch(imgUrl, {
+        headers: { Accept: 'image/*', 'User-Agent': UA, Cookie: cookieHeader(session.cookies) },
+        redirect: 'follow',
+      });
+      if (imgRes.ok) {
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        const mime = imgRes.headers.get('content-type') ?? 'image/png';
+        captchaDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      }
+    }
+
+    const sessionId = crypto.randomUUID();
+    erpSessions.set(sessionId, session);
+    console.log(`[attkro] erp/captcha session issued: ${sessionId}`);
+    res.json({
+      sessionId,
+      captchaDataUrl, // '' when the ERP has no captcha img — login still works
+      captchaRequired: Boolean(captchaDataUrl),
+    });
+  } catch (err) {
+    console.error('[attkro] erp/captcha failed:', (err as Error).message);
+    res.status(502).json({ error: `CAPTCHA fetch failed: ${(err as Error).message}` });
+  }
+});
+
+/**
+ * /api/erp/login — complete the login handshake and return the parsed
+ * snapshot in one request. The password lives in memory only for the
+ * duration of this handler; it is never logged or persisted.
+ */
+app.post('/api/erp/login', async (req: Request, res: Response) => {
+  const {
+    sessionId,
+    studentId,
+    password,
+    captcha,
+    academicYear = '2026-2027',
+    semester = 'Odd Sem',
+  } = req.body as {
+    sessionId?: string;
+    studentId?: string;
+    password?: string;
+    captcha?: string;
+    academicYear?: string;
+    semester?: string;
+  };
+
+  if (!sessionId || !studentId || typeof password !== 'string') {
+    res.status(400).json({ error: 'sessionId, studentId and password are required' });
+    return;
+  }
+  const session = erpSessions.get(sessionId);
+  if (!session || Date.now() - session.createdAt > ERP_SESSION_TTL_MS) {
+    erpSessions.delete(sessionId);
+    res.status(400).json({
+      error: 'Session expired or unknown — request a fresh CAPTCHA (POST /api/erp/captcha)',
+    });
+    return;
+  }
+
+  try {
+    // Build the form using the field names discovered from the login page.
+    const form = new URLSearchParams();
+    if (session.csrf) form.set(session.csrfName, session.csrf);
+    form.set(session.fields.username ?? 'username', studentId);
+    form.set(session.fields.password ?? 'password', password);
+    if (captcha) form.set(session.fields.captcha ?? 'captcha', captcha);
+
+    const loginRes = await fetch(ERP_LOGIN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': UA,
+        Origin: ERP_BASE,
+        Referer: ERP_LOGIN_URL,
+        Cookie: cookieHeader(session.cookies),
+      },
+      body: form.toString(),
+      redirect: 'follow',
+    });
+
+    // Merge any new cookies set by the login (fresh PHPSESSID etc.).
+    const cookies = mergeCookies(session.cookies, parseSetCookies(loginRes));
+
+    const finalUrl = loginRes.url || '';
+    const stillOnLogin = /site%2Flogin|site\/login/i.test(finalUrl);
+    const html = await loginRes.text();
+    const hasPasswordField = /<input[^>]*name=["'][^"']*pass/i.test(html);
+    const hasLogout = /logout/i.test(html);
+    const failed =
+      loginRes.status === 401 ||
+      loginRes.status === 403 ||
+      (stillOnLogin && !hasLogout) ||
+      /invalid\s+captc|captc\w*\s+(incorrect|invalid|error)|user\s+not\s+found|incorrect\s+passw|wrong\s+(passw|user)|invalid\s+credentials|access\s+denied/i.test(html);
+
+    // Always drop the one-shot session; the password is now out of scope.
+    erpSessions.delete(sessionId);
+    if (failed) {
+      res.status(401).json({
+        error: hasPasswordField
+          ? 'Login failed — check your Student ID & password, or refresh the CAPTCHA and try again'
+          : `Login failed (HTTP ${loginRes.status}) — check your credentials`,
+      });
+      return;
+    }
+
+    // Success: fetch + parse all 5 ERP pages with the authenticated cookies.
+    const urls = [
+      ERP_ROUTES.identity,
+      attendanceUrl(academicYear, semester),
+      ERP_ROUTES.timetable,
+      ERP_ROUTES.seating,
+      ERP_ROUTES.cgpa,
+    ];
+    const pages = await Promise.all(
+      urls.map(async (u) => ({ html: await erpFetch(u, cookieHeader(cookies)), url: u }))
+    );
+    const snap = parseAll(pages, { academicYear, semester });
+    res.json(snap);
+  } catch (err) {
+    erpSessions.delete(sessionId);
+    res.status(502).json({
+      error: `ERP login relay failed: ${(err as Error).message}`,
     });
   }
 });

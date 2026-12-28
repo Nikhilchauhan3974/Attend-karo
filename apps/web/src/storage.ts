@@ -126,3 +126,79 @@ export async function clearSnapshot(key: string): Promise<void> {
     r.onerror = () => reject(r.error);
   });
 }
+
+/* ------------------------------------------------------------------ */
+/* "Remember this device" — encrypted ERP credentials (on-device only) */
+/* ------------------------------------------------------------------ */
+
+export interface DeviceCreds {
+  studentId: string;
+  password: string;
+}
+
+const CRED_KEY = 'attkro-creds';
+
+/**
+ * Encrypt the ERP credentials on-device with the same AES-GCM key as the
+ * snapshot cache and keep them in IndexedDB. Nothing is ever sent to or
+ * stored on the relay server; these exist only to auto-fill the login form
+ * so the user can renew with CAPTCHA only.
+ */
+export async function saveCreds(c: DeviceCreds): Promise<void> {
+  const db = await openDb();
+  const aes = await getOrCreateKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    aes,
+    new TextEncoder().encode(JSON.stringify(c)) as unknown as BufferSource
+  );
+  const rec: CacheRecord = {
+    key: CRED_KEY,
+    encrypted: true,
+    iv: b64(iv),
+    data: b64(ct),
+    syncedAt: new Date().toISOString(),
+  };
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(KEY_STORE, 'readwrite');
+    const r = tx.objectStore(KEY_STORE).put(rec, CRED_KEY);
+    r.onsuccess = () => resolve();
+    r.onerror = () => reject(r.error);
+  });
+}
+
+export async function loadCreds(): Promise<DeviceCreds | null> {
+  const db = await openDb();
+  const rec = await new Promise<CacheRecord | null>((resolve, reject) => {
+    const r = db.transaction(KEY_STORE).objectStore(KEY_STORE).get(CRED_KEY);
+    r.onsuccess = () => resolve((r.result as CacheRecord) ?? null);
+    r.onerror = () => reject(r.error);
+  });
+  if (!rec) return null;
+  try {
+    const aes = await getOrCreateKey();
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: un64(rec.iv) },
+      aes,
+      un64(rec.data) as unknown as BufferSource
+    );
+    return JSON.parse(new TextDecoder().decode(pt)) as DeviceCreds;
+  } catch {
+    return null; // tampered or wrong origin — treat as not remembered
+  }
+}
+
+export async function clearCreds(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KEY_STORE, 'readwrite');
+      const r = tx.objectStore(KEY_STORE).delete(CRED_KEY);
+      r.onsuccess = () => resolve();
+      r.onerror = () => reject(r.error);
+    });
+  } catch {
+    /* best-effort */
+  }
+}

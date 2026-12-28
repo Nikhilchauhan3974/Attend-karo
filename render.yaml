@@ -24,5 +24,6 @@ services:
       - key: PORT
         value: 10000
       - key: CORS_ORIGINS
-        # Replace with your deployed web app, e.g. https://attend-kro.vercel.app
-        value: https://YOUR_APP.vercel.app
+        # Comma-separated extra allowed origins. The Vercel app + localhost:5173
+        # are always allowed by default in code; CORS_ORIGINS extends the list.
+        value: https://attend-karo-navy.vercel.app,http://localhost:5173

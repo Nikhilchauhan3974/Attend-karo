@@ -14,7 +14,8 @@ import {
   timetablesToIcs,
   weightsFor,
 } from '@attend-kro/core';
-import { fetchDemo, fetchViaRelay, loadCache, onExtensionSync } from './api';
+import { fetchDemo, fetchErpCaptcha, fetchErpLogin, ErpCaptcha, loadCache, onExtensionSync } from './api';
+import { clearCreds, loadCreds, saveCreds } from './storage';
 
 function pctColor(pct: number, threshold: number): string {
   if (pct >= threshold) return 'text-emerald-400';
@@ -53,7 +54,6 @@ function saveSettings(s: AppSettings): void {
 export default function App() {
   const [connected, setConnected] = useState(false);
   const [demo, setDemo] = useState(true);
-  const [relay, setRelay] = useState({ universityId: '', password: '' });
   const [year, setYear] = useState(ACADEMIC_YEARS[0]);
   const [sem, setSem] = useState<string>(SEMESTERS[0]);
   const [snap, setSnap] = useState<ErpSnapshot | null>(null);
@@ -80,23 +80,23 @@ export default function App() {
     async (y: string, s: string) => {
       setSyncing(true);
       try {
-        const cached = await loadCache(y, s);
-        if (cached) {
-          setSnap(cached);
+        if (demo) {
+          setSnap(await fetchDemo(y, s));
           setConnected(true);
+        } else {
+          const cached = await loadCache(y, s);
+          if (cached) {
+            setSnap(cached);
+            setConnected(true);
+          }
         }
-        const live = demo
-          ? await fetchDemo(y, s)
-          : await fetchViaRelay(y, s, relay);
-        setSnap(live);
-        setConnected(true);
       } catch {
-        // Offline / relay down: keep the cached snapshot.
+        // Offline: keep whatever snapshot we already have.
       } finally {
         setSyncing(false);
       }
     },
-    [demo, relay]
+    [demo]
   );
 
   const enter = () => {
@@ -111,6 +111,13 @@ export default function App() {
       setDemo(false);
     });
     return off;
+  }, []);
+
+  // Direct ERP login result (stateless captcha relay).
+  const onErpLogin = useCallback((s: ErpSnapshot) => {
+    setSnap(s);
+    setConnected(true);
+    setDemo(false);
   }, []);
 
   const weights = useMemo(
@@ -162,13 +169,12 @@ export default function App() {
     return <SignIn
       demo={demo}
       setDemo={setDemo}
-      relay={relay}
-      setRelay={setRelay}
       year={year}
       setYear={setYear}
       sem={sem}
       setSem={setSem}
       onEnter={enter}
+      onErpLogin={onErpLogin}
       syncing={syncing}
     />;
   }
@@ -194,7 +200,15 @@ export default function App() {
             </p>
           </div>
         </div>
-        <button className="text-xs text-slate-400 hover:text-slate-200" onClick={() => setConnected(false)} title="Switch semester / demo">
+        <button
+          className="text-xs text-slate-400 hover:text-slate-200"
+          title="Sign out / switch semester or demo"
+          onClick={() => {
+            void clearCreds();
+            setSnap(null);
+            setConnected(false);
+          }}
+        >
           {badge || (syncing ? 'Syncing…' : 'Tap to Refresh')}
         </button>
       </header>
@@ -252,18 +266,84 @@ export default function App() {
 function SignIn(props: {
   demo: boolean;
   setDemo: (v: boolean) => void;
-  relay: { universityId: string; password: string };
-  setRelay: (v: { universityId: string; password: string }) => void;
   year: string;
   setYear: (v: string) => void;
   sem: string;
   setSem: (v: string) => void;
   onEnter: () => void;
+  onErpLogin: (snap: ErpSnapshot) => void;
   syncing: boolean;
 }) {
-  const { demo, setDemo, relay, setRelay } = props;
+  const { demo, setDemo, onEnter, onErpLogin, syncing } = props;
+
+  // ---- direct ERP login state ----
+  const [studentId, setStudentId] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPw, setShowPw] = useState(false);
+  const [captcha, setCaptcha] = useState<ErpCaptcha | null>(null);
+  const [captchaCode, setCaptchaCode] = useState('');
+  const [captchaLoading, setCaptchaLoading] = useState(false);
+  const [remember, setRemember] = useState(false);
+  const [authorized, setAuthorized] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const loadCaptcha = useCallback(async () => {
+    setCaptchaLoading(true);
+    setLoginError('');
+    try {
+      setCaptcha(await fetchErpCaptcha());
+      setCaptchaCode('');
+    } catch (e) {
+      setLoginError((e as Error).message);
+    } finally {
+      setCaptchaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCaptcha(); // fetch the CAPTCHA image up front
+  }, [loadCaptcha]);
+
+  // Restore "remember this device" credentials (encrypted on-device).
+  useEffect(() => {
+    void (async () => {
+      const c = await loadCreds();
+      if (c) {
+        setStudentId(c.studentId);
+        setPassword(c.password);
+        setRemember(true);
+      }
+    })();
+  }, []);
+
+  const submitErp = async () => {
+    if (!captcha) {
+      setLoginError('CAPTCHA not loaded yet — tap "New code".');
+      return;
+    }
+    setLoggingIn(true);
+    setLoginError('');
+    try {
+      const snap = await fetchErpLogin(
+        { sessionId: captcha.sessionId, studentId, password, captcha: captchaCode },
+        props.year,
+        props.sem
+      );
+      if (remember) await saveCreds({ studentId, password });
+      onErpLogin(snap);
+    } catch (e) {
+      setLoginError((e as Error).message);
+      if (captcha.captchaRequired) void loadCaptcha(); // fresh code after failure
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const captchaBlocksSubmit = Boolean(captcha?.captchaRequired && !captchaCode.trim());
+
   return (
-    <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4">
+    <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-8">
       <div className="mb-6 text-center">
         <h1 className="text-3xl font-extrabold tracking-tight">
           Attend <span className="text-brand-500">Kro</span>
@@ -272,9 +352,124 @@ function SignIn(props: {
           KL University ERP companion — attendance, timetable, seating rooms & CGPA in one offline-ready dashboard.
         </p>
       </div>
-      <div className="card space-y-4">
+
+      {/* ── Sign in to KL ERP ── */}
+      <div className="card space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold">Sign in to KL ERP</h2>
+          <span className="text-[10px] uppercase tracking-wider text-slate-500">stateless relay · zero storage</span>
+        </div>
+
+        <label className="block text-xs font-semibold text-slate-400">
+          Student ID
+          <input
+            className="input mt-1"
+            placeholder="Your KL ERP university ID"
+            value={studentId}
+            onChange={(e) => setStudentId(e.target.value)}
+            autoComplete="username"
+          />
+        </label>
+
+        <label className="block text-xs font-semibold text-slate-400">
+          ERP password
+          <div className="relative mt-1">
+            <input
+              className="input w-full pr-14"
+              type={showPw ? 'text' : 'password'}
+              placeholder="••••••••"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPw((v) => !v)}
+              aria-label={showPw ? 'Hide password' : 'Show password'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-400 hover:text-slate-200"
+            >
+              {showPw ? 'hide' : 'show'}
+            </button>
+          </div>
+        </label>
+
+        {/* Security verification (CAPTCHA) */}
+        <div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-400">Security verification</span>
+            <button
+              type="button"
+              onClick={() => void loadCaptcha()}
+              disabled={captchaLoading}
+              className="text-xs font-semibold text-brand-500 hover:underline disabled:opacity-50"
+            >
+              {captchaLoading ? 'Fetching…' : 'New code ↻'}
+            </button>
+          </div>
+          {captcha?.captchaDataUrl ? (
+            <img
+              src={captcha.captchaDataUrl}
+              alt="ERP security code"
+              className="mt-1 h-12 rounded-lg bg-white object-contain ring-1 ring-white/10"
+            />
+          ) : (
+            <p className="mt-1 rounded-lg bg-white/5 px-3 py-2 text-[11px] text-slate-500">
+              {captchaLoading
+                ? 'Fetching CAPTCHA…'
+                : 'No CAPTCHA image from the ERP relay — enter your details and sign in.'}
+            </p>
+          )}
+          {captcha?.captchaRequired && (
+            <input
+              className="input mt-2"
+              placeholder="Enter the code shown above"
+              value={captchaCode}
+              onChange={(e) => setCaptchaCode(e.target.value)}
+            />
+          )}
+        </div>
+
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-400">
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(e) => setRemember(e.target.checked)}
+            className="mt-0.5 accent-brand-600"
+          />
+          <span>Remember this device (store credentials encrypted in this browser for CAPTCHA-only renewal)</span>
+        </label>
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-400">
+          <input
+            type="checkbox"
+            checked={authorized}
+            onChange={(e) => setAuthorized(e.target.checked)}
+            className="mt-0.5 accent-brand-600"
+          />
+          <span>I'm signing in to my own authorized ERP account.</span>
+        </label>
+
+        {loginError && (
+          <p className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-300 ring-1 ring-rose-500/30">
+            {loginError}
+          </p>
+        )}
+
+        <button
+          disabled={loggingIn || !authorized || !studentId.trim() || !password || captchaBlocksSubmit}
+          onClick={() => void submitErp()}
+          className="btn-primary w-full disabled:opacity-60"
+        >
+          {loggingIn ? 'Signing in & syncing…' : 'Sign in securely →'}
+        </button>
+        <p className="text-[10px] leading-relaxed text-slate-600">
+          The password is relayed in-memory only — the server never stores or logs credentials.
+        </p>
+      </div>
+
+      {/* ── Fallbacks: demo mode / extension sync ── */}
+      <div className="card mt-4 space-y-3">
         <label className="flex cursor-pointer items-center justify-between text-sm font-semibold">
-          Demo Mode
+          Use Demo Mode (no login)
           <button
             role="switch"
             aria-checked={demo}
@@ -286,58 +481,43 @@ function SignIn(props: {
             />
           </button>
         </label>
-        {demo ? (
-          <p className="text-xs text-slate-400">
-            Explore with a realistic KL dataset — no login required.
-          </p>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-xs text-slate-400">
-              Connect through the stateless API relay. Your credentials are used in-memory for this handshake only — the server stores nothing.
-            </p>
-            <input
-              className="input"
-              placeholder="University ID / ERP user"
-              value={relay.universityId}
-              onChange={(e) => setRelay({ ...relay, universityId: e.target.value })}
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="ERP password (memory-only, never stored)"
-              value={relay.password}
-              onChange={(e) => setRelay({ ...relay, password: e.target.value })}
-            />
-            <p className="text-[11px] text-slate-500">
-              Prefer no password entry? Use the browser extension — it piggybacks on your logged-in ERP tab.
-            </p>
-          </div>
+        {demo && (
+          <>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="text-xs font-semibold text-slate-400">
+                Academic Year
+                <select value={props.year} onChange={(e) => props.setYear(e.target.value)} className="input mt-1">
+                  {ACADEMIC_YEARS.map((y) => (
+                    <option key={y} value={y}>{y}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-semibold text-slate-400">
+                Semester
+                <select value={props.sem} onChange={(e) => props.setSem(e.target.value)} className="input mt-1">
+                  {SEMESTERS.map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <button disabled={syncing} onClick={onEnter} className="btn-ghost w-full">
+              {syncing ? 'Loading…' : 'Enter Dashboard (Demo)'}
+            </button>
+          </>
         )}
-        <div className="grid grid-cols-2 gap-3">
-          <label className="text-xs font-semibold text-slate-400">
-            Academic Year
-            <select value={props.year} onChange={(e) => props.setYear(e.target.value)} className="input mt-1">
-              {ACADEMIC_YEARS.map((y) => (
-                <option key={y} value={y}>{y}</option>
-              ))}
-            </select>
-          </label>
-          <label className="text-xs font-semibold text-slate-400">
-            Semester
-            <select value={props.sem} onChange={(e) => props.setSem(e.target.value)} className="input mt-1">
-              {SEMESTERS.map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <button
-          disabled={props.syncing || (!demo && !relay.universityId)}
-          onClick={props.onEnter}
-          className="btn-primary w-full disabled:opacity-60"
-        >
-          {props.syncing ? 'Syncing…' : demo ? 'Enter Dashboard (Demo)' : 'Connect & Enter Dashboard'}
-        </button>
+        <p className="text-[11px] leading-relaxed text-slate-500">
+          Prefer no password entry?{' '}
+          <a
+            href="https://newerp.kluniversity.in"
+            target="_blank"
+            rel="noreferrer"
+            className="text-brand-500 hover:underline"
+          >
+            Log in on the ERP and use Chrome Extension Sync
+          </a>{' '}
+          — it piggybacks on your session with zero password handling.
+        </p>
       </div>
     </div>
   );
