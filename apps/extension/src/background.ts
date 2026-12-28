@@ -108,6 +108,6 @@ chrome.tabs.onUpdated.addListener((_id, info, tab) => {
   if (info.status !== 'complete') return;
   if (!tab.url?.includes('newerp.kluniversity.in')) return;
   void chrome.scripting
-    .executeScript({ target: { tabId: _id }, files: ['dist/src/content.js'] })
+    .executeScript({ target: { tabId: _id }, files: ['src/content.js'] })
     .catch(() => undefined);
 });

@@ -76,7 +76,7 @@ export function parseIdentity(doc: Dom, pageUrl?: string): StudentIdentity {
       break;
     }
     // A header link showing just the roll number is a common Yii ERP pattern.
-    const roll = t.match(/^(?:[A-Z]{1,4})\d{4,8}(?:\/\d+)?$/);
+    const roll = t.match(/^(?:[A-Z]{1,4})\d{4,8}(?::\d+)?$/);
     if (roll && /univ|id|welcome/i.test((el.previousElementSibling?.textContent || '').slice(0, 40))) {
       universityId = roll[0];
       break;

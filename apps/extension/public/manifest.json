@@ -14,19 +14,19 @@
     "https://newerp.kluniversity.in/*"
   ],
   "background": {
-    "service_worker": "dist/src/background.js",
+    "service_worker": "src/background.js",
     "type": "module"
   },
   "content_scripts": [
     {
       "matches": ["https://newerp.kluniversity.in/*"],
-      "js": ["dist/src/content.js"],
+      "js": ["src/content.js"],
       "run_at": "document_idle"
     }
   ],
   "action": {
     "default_title": "Attend Kro",
-    "default_popup": "dist/popup.html"
+    "default_popup": "popup.html"
   },
   "icons": {
     "16": "icons/icon16.png",
